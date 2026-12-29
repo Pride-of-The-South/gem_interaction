@@ -588,12 +588,6 @@ exports('RemoveResource',  RemoveResource)
 exports('SetEnabled',      SetEnabled)
 exports('IsEnabled',       IsEnabled)
 
-GemInternal = {
-    AddVehicleBone = AddVehicleBone,
-    AddStateBag    = AddStateBag,
-    GetVehicleDims = getVehicleDims,
-}
-
 AddEventHandler('onResourceStop', function(stoppedRes)
     if stoppedRes == GetCurrentResourceName() then return end
     RemoveResource(stoppedRes)

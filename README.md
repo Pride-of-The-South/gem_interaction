@@ -2,10 +2,7 @@
 
 Standalone FiveM interaction framework that renders minimal white `O` circles directly inside GTA V's 3D GPU pass (`SetDrawOrigin` + Runtime TXD RGBA sprites) — **zero NUI latency**, completely welded to 3D bones, props, entities, and world coordinates. As you walk closer, the single focused `O` circle smoothly fades/morphs into a crisp `[E] Action` pill (tap or hold with a radial progress ring, optional red warning triangle, and optional stacked secondary `[G]` action).
 
-**Built-in Module:**
-- **Vehicles (`client/vehicles.lua`):** Attaches `O` circles to trunks (`boot`), hoods (`bonnet`), and a single centered seam circle for dual rear cargo doors (`door_dside_r` + `door_pside_r`) on attached, stationary vehicles.
-
-*(Like `ox_target`, all other scripts register their own interactions via exports — and `gem_interaction` automatically hides whenever `IsNuiFocused()` is true and cleans up on `onResourceStop`.)*
+*(Pure generic targeting library like `ox_target` — all other resources, including `gem_vehicles` and `ewe-inventory`, register their own interactions via exports. `gem_interaction` automatically hides whenever `IsNuiFocused()` is true and cleans up on `onResourceStop`.)*
 
 ---
 
@@ -134,11 +131,10 @@ exports.gem_interaction:AddVehicleBone('door_dside_f', {
 })
 ```
 
-### 7. Utility Exports & Events
+### 7. Utility Exports
 - `exports.gem_interaction:GetFocused()` → `{ id, entity, coords, distance, stateValue } | nil`
-- `exports.gem_interaction:AttachVehicle(veh)` / `DetachVehicle(veh)` / `IsVehicleAttached(veh)`
 - `exports.gem_interaction:Update(id, patch)`
 - `exports.gem_interaction:Remove(id)` / `RemoveByEntity(entity)` / `RemoveResource(resourceName)`
 - `exports.gem_interaction:SetEnabled(bool)` / `IsEnabled()`
-- Client event: `AddEventHandler('gem_interaction:vehicleDoorToggled', function(veh, doorIdx, isNowOpen) ... end)`
-- Suppress default vehicle doors on a specific vehicle: `Entity(veh).state.gemNoDefaultDoors = true`
+
+*(Vehicle door/trunk/hood interactions, `AttachVehicle`/`DetachVehicle`/`IsVehicleAttached`, and `gem_vehicles:doorToggled` live in **`gem_vehicles`**.)*
