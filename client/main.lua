@@ -18,17 +18,22 @@ local globalEnabled = true
 local staticPoints   = {} -- [id] = entry (fixed vector3)
 local entityPoints   = {} -- [id] = entry (entity + bone/offset)
 local modelRules     = {} -- [id] = rule  (modelHash set -> auto-discovered props/peds)
+local stateBagRules  = {} -- [id] = rule  (networked entity state bag key -> auto-discovered entities)
+local predicateRules = {} -- [id] = rule  (global object/ped filter predicate -> auto-discovered entities)
 local vehicleRules   = {} -- [id] = rule  (vehicle bone rules -> auto-discovered vehicles)
 
--- Auto-discovered live instances from modelRules & vehicleRules
-local modelInstances   = {} -- [ruleId] = { [entity] = instance }
-local vehicleInstances = {} -- [ruleId] = { [veh] = { [slotKey] = instance } }
+-- Auto-discovered live instances from modelRules, stateBagRules, predicateRules & vehicleRules
+local modelInstances     = {} -- [ruleId] = { [entity] = instance }
+local stateBagInstances  = {} -- [ruleId] = { [entity] = instance }
+local predicateInstances = {} -- [ruleId] = { [entity] = instance }
+local vehicleInstances   = {} -- [ruleId] = { [veh] = { [slotKey] = instance } }
 
 -- Per-point smooth visual state (handles fade-in, fade-out, pop-in, and pulse)
 local visState = {}
 
 -- Input / Focus state
 local focusedId        = nil
+local focusedSnapshot  = nil
 local holdPointId      = nil
 local holdStartTime    = 0
 local holdTriggered    = false
@@ -413,9 +418,98 @@ local function AddVehicleBone(bones, opts)
     return id
 end
 
+local function buildModelHashSet(models)
+    if not models then return nil end
+    local hashSet = {}
+    local count = 0
+    if type(models) == 'table' then
+        for _, m in ipairs(models) do
+            local h = toModelHash(m)
+            if h then hashSet[h] = true; count = count + 1 end
+        end
+    else
+        local h = toModelHash(models)
+        if h then hashSet[h] = true; count = count + 1 end
+    end
+    return count > 0 and hashSet or nil
+end
+
+--- Auto-attach an interaction to any nearby networked entity with Entity(ent).state[stateKey] ~= nil.
+--- Passes `stateValue` inside `ctx` to callbacks (`canInteract`, `label`, `warning`, `onSelect`, `secondary`).
+local function AddStateBag(stateKey, opts)
+    if type(stateKey) ~= 'string' or stateKey == '' then
+        print('^1[gem_interaction]^7 AddStateBag requires a non-empty stateKey string')
+        return nil
+    end
+    opts = opts or {}
+    local owner = GetInvokingResource() or GetCurrentResourceName()
+    local id = opts.id or genId('sbag')
+    local rule = normalizeOptions(opts, owner)
+    rule.id = id
+    rule.kind = 'statebag'
+    rule.stateKey = stateKey
+    rule.pools = (type(opts.pools) == 'table' and #opts.pools > 0) and opts.pools or { 'CObject' }
+    rule.models = buildModelHashSet(opts.models or opts.model)
+    rule.scanDist = opts.scanDist or math.max(12.0, rule.viewDist + 5.0)
+    stateBagRules[id] = rule
+    stateBagInstances[id] = {}
+    return id
+end
+
+--- Convenience alias for AddPoint accepting `radius` -> `interactDist` (for ox_target / qb-target familiarity).
+local function AddZone(opts)
+    if type(opts) ~= 'table' or not opts.coords then
+        print('^1[gem_interaction]^7 AddZone requires opts.coords')
+        return nil
+    end
+    local copy = {}
+    for k, v in pairs(opts) do copy[k] = v end
+    if copy.radius and not copy.interactDist then
+        copy.interactDist = copy.radius
+    end
+    return AddPoint(copy)
+end
+
+local function addGlobalPoolRule(poolName, opts)
+    opts = opts or {}
+    local owner = GetInvokingResource() or GetCurrentResourceName()
+    local id = opts.id or genId(poolName == 'CPed' and 'gped' or 'gobj')
+    local rule = normalizeOptions(opts, owner)
+    rule.id = id
+    rule.kind = 'predicate'
+    rule.poolName = poolName
+    rule.filter = opts.filter
+    rule.models = buildModelHashSet(opts.models or opts.model)
+    rule.scanDist = opts.scanDist or math.max(12.0, rule.viewDist + 5.0)
+    predicateRules[id] = rule
+    predicateInstances[id] = {}
+    return id
+end
+
+--- Auto-attach an interaction to nearby CObject props passing optional `opts.filter(entity)` / `opts.models`.
+local function AddGlobalObject(opts)
+    return addGlobalPoolRule('CObject', opts)
+end
+
+--- Auto-attach an interaction to nearby CPed peds passing optional `opts.filter(entity)` / `opts.models`.
+local function AddGlobalPed(opts)
+    return addGlobalPoolRule('CPed', opts)
+end
+
+local function GetFocused()
+    if not focusedSnapshot then return nil end
+    return {
+        id         = focusedSnapshot.id,
+        entity     = focusedSnapshot.entity,
+        coords     = focusedSnapshot.coords,
+        distance   = focusedSnapshot.distance,
+        stateValue = focusedSnapshot.stateValue,
+    }
+end
+
 local function Update(id, patch)
     if not id or type(patch) ~= 'table' then return false end
-    local entry = staticPoints[id] or entityPoints[id] or modelRules[id] or vehicleRules[id]
+    local entry = staticPoints[id] or entityPoints[id] or modelRules[id] or stateBagRules[id] or predicateRules[id] or vehicleRules[id]
     if not entry then return false end
     for k, v in pairs(patch) do
         if k == 'coords' and v then
@@ -438,6 +532,8 @@ local function Remove(id)
     if staticPoints[id] then staticPoints[id] = nil; removed = true end
     if entityPoints[id] then entityPoints[id] = nil; removed = true end
     if modelRules[id] then modelRules[id] = nil; modelInstances[id] = nil; removed = true end
+    if stateBagRules[id] then stateBagRules[id] = nil; stateBagInstances[id] = nil; removed = true end
+    if predicateRules[id] then predicateRules[id] = nil; predicateInstances[id] = nil; removed = true end
     if vehicleRules[id] then vehicleRules[id] = nil; vehicleInstances[id] = nil; removed = true end
     return removed
 end
@@ -453,16 +549,19 @@ end
 
 local function RemoveResource(resName)
     if not resName then return end
-    for id, e in pairs(staticPoints) do if e.resource == resName then staticPoints[id] = nil end end
-    for id, e in pairs(entityPoints) do if e.resource == resName then entityPoints[id] = nil end end
-    for id, r in pairs(modelRules)   do if r.resource == resName then modelRules[id] = nil; modelInstances[id] = nil end end
-    for id, r in pairs(vehicleRules) do if r.resource == resName then vehicleRules[id] = nil; vehicleInstances[id] = nil end end
+    for id, e in pairs(staticPoints)   do if e.resource == resName then staticPoints[id] = nil end end
+    for id, e in pairs(entityPoints)   do if e.resource == resName then entityPoints[id] = nil end end
+    for id, r in pairs(modelRules)     do if r.resource == resName then modelRules[id] = nil; modelInstances[id] = nil end end
+    for id, r in pairs(stateBagRules)  do if r.resource == resName then stateBagRules[id] = nil; stateBagInstances[id] = nil end end
+    for id, r in pairs(predicateRules) do if r.resource == resName then predicateRules[id] = nil; predicateInstances[id] = nil end end
+    for id, r in pairs(vehicleRules)   do if r.resource == resName then vehicleRules[id] = nil; vehicleInstances[id] = nil end end
 end
 
 local function SetEnabled(state)
     globalEnabled = (state == true)
     if not globalEnabled then
         focusedId = nil
+        focusedSnapshot = nil
         holdPointId = nil
         visState = {}
     end
@@ -472,20 +571,26 @@ local function IsEnabled()
     return globalEnabled
 end
 
-exports('AddPoint',       AddPoint)
-exports('AddEntity',      AddEntity)
-exports('AddBone',        AddBone)
-exports('AddModel',       AddModel)
-exports('AddVehicleBone', AddVehicleBone)
-exports('Update',         Update)
-exports('Remove',         Remove)
-exports('RemoveByEntity', RemoveByEntity)
-exports('RemoveResource', RemoveResource)
-exports('SetEnabled',     SetEnabled)
-exports('IsEnabled',      IsEnabled)
+exports('AddPoint',        AddPoint)
+exports('AddZone',         AddZone)
+exports('AddEntity',       AddEntity)
+exports('AddBone',         AddBone)
+exports('AddModel',        AddModel)
+exports('AddStateBag',     AddStateBag)
+exports('AddGlobalObject', AddGlobalObject)
+exports('AddGlobalPed',    AddGlobalPed)
+exports('AddVehicleBone',  AddVehicleBone)
+exports('GetFocused',      GetFocused)
+exports('Update',          Update)
+exports('Remove',          Remove)
+exports('RemoveByEntity',  RemoveByEntity)
+exports('RemoveResource',  RemoveResource)
+exports('SetEnabled',      SetEnabled)
+exports('IsEnabled',       IsEnabled)
 
 GemInternal = {
     AddVehicleBone = AddVehicleBone,
+    AddStateBag    = AddStateBag,
     GetVehicleDims = getVehicleDims,
 }
 
@@ -495,8 +600,118 @@ AddEventHandler('onResourceStop', function(stoppedRes)
 end)
 
 -- =============================================================================
--- BACKGROUND POOL SCANNERS (MODELS & VEHICLE BONES) — LOW OVERHEAD
+-- BACKGROUND POOL SCANNERS (MODELS, STATE BAGS, GLOBAL & VEHICLE BONES)
 -- =============================================================================
+CreateThread(function()
+    while true do
+        Wait(400)
+        if not globalEnabled or (not next(stateBagRules) and not next(predicateRules)) then
+            goto continue_dynamic
+        end
+
+        local ped = PlayerPedId()
+        local pPos = GetEntityCoords(ped)
+        local cachedPools = {}
+
+        local function getCachedPool(poolName)
+            local p = cachedPools[poolName]
+            if not p then
+                p = GetGamePool(poolName)
+                cachedPools[poolName] = p
+            end
+            return p
+        end
+
+        -- 1. Networked Entity State Bag rules (e.g. Entity(obj).state.eweDrop)
+        for ruleId, rule in pairs(stateBagRules) do
+            local instMap = stateBagInstances[ruleId]
+            if not instMap then instMap = {}; stateBagInstances[ruleId] = instMap end
+            local seen = {}
+
+            for pIdx = 1, #rule.pools do
+                local pool = getCachedPool(rule.pools[pIdx])
+                for i = 1, #pool do
+                    local ent = pool[i]
+                    if ent ~= ped and DoesEntityExist(ent) and NetworkGetEntityIsNetworked(ent) then
+                        local mdlOk = (not rule.models) or (rule.models[GetEntityModel(ent)] == true)
+                        if mdlOk then
+                            local ePos = GetEntityCoords(ent)
+                            if #(pPos - ePos) <= rule.scanDist then
+                                local st = Entity(ent).state
+                                local val = st and st[rule.stateKey] or nil
+                                if val ~= nil then
+                                    seen[ent] = true
+                                    local existing = instMap[ent]
+                                    if not existing then
+                                        instMap[ent] = {
+                                            id         = ruleId .. '_s_' .. ent,
+                                            rule       = rule,
+                                            entity     = ent,
+                                            boneIdx    = resolveBoneIndex(ent, rule.bone),
+                                            stateValue = val,
+                                        }
+                                    else
+                                        existing.stateValue = val
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            for ent in pairs(instMap) do
+                if not seen[ent] then
+                    instMap[ent] = nil
+                end
+            end
+        end
+
+        -- 2. Global object / ped predicate rules
+        for ruleId, rule in pairs(predicateRules) do
+            local instMap = predicateInstances[ruleId]
+            if not instMap then instMap = {}; predicateInstances[ruleId] = instMap end
+            local seen = {}
+            local pool = getCachedPool(rule.poolName)
+
+            for i = 1, #pool do
+                local ent = pool[i]
+                if ent ~= ped and DoesEntityExist(ent) then
+                    local mdlOk = (not rule.models) or (rule.models[GetEntityModel(ent)] == true)
+                    if mdlOk then
+                        local ePos = GetEntityCoords(ent)
+                        if #(pPos - ePos) <= rule.scanDist then
+                            local pass = true
+                            if isCallable(rule.filter) then
+                                pass = (safeCall(rule.filter, ent) == true)
+                            end
+                            if pass then
+                                seen[ent] = true
+                                if not instMap[ent] then
+                                    instMap[ent] = {
+                                        id      = ruleId .. '_p_' .. ent,
+                                        rule    = rule,
+                                        entity  = ent,
+                                        boneIdx = resolveBoneIndex(ent, rule.bone),
+                                    }
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            for ent in pairs(instMap) do
+                if not seen[ent] then
+                    instMap[ent] = nil
+                end
+            end
+        end
+
+        ::continue_dynamic::
+    end
+end)
+
 CreateThread(function()
     while true do
         Wait(450)
@@ -630,13 +845,14 @@ local function triggerAction(cand, actionDef, isSecondary)
     end
 
     local ctx = {
-        id       = cand.id,
-        entity   = cand.entity,
-        bone     = cand.boneName or cand.entry.bone,
-        boneIdx  = cand.boneIdx,
-        coords   = cand.worldPos,
-        distance = cand.dist,
-        data     = cand.entry.data,
+        id         = cand.id,
+        entity     = cand.entity,
+        bone       = cand.boneName or cand.entry.bone,
+        boneIdx    = cand.boneIdx,
+        coords     = cand.worldPos,
+        distance   = cand.dist,
+        data       = cand.entry.data,
+        stateValue = cand.stateValue,
     }
 
     if isCallable(actionDef.onSelect) then
@@ -647,10 +863,11 @@ local function triggerAction(cand, actionDef, isSecondary)
     end
     if actionDef.serverEvent then
         TriggerServerEvent(actionDef.serverEvent, {
-            id     = cand.id,
-            coords = cand.worldPos,
-            bone   = ctx.bone,
-            data   = cand.entry.data,
+            id         = cand.id,
+            coords     = cand.worldPos,
+            bone       = ctx.bone,
+            data       = cand.entry.data,
+            stateValue = cand.stateValue,
         })
     end
 end
@@ -658,8 +875,10 @@ end
 local function hasAnyRegistered()
     if next(staticPoints) then return true end
     if next(entityPoints) then return true end
-    for _, m in pairs(modelInstances) do if next(m) then return true end end
-    for _, v in pairs(vehicleInstances) do if next(v) then return true end end
+    for _, m in pairs(modelInstances)     do if next(m) then return true end end
+    for _, s in pairs(stateBagInstances)  do if next(s) then return true end end
+    for _, p in pairs(predicateInstances) do if next(p) then return true end end
+    for _, v in pairs(vehicleInstances)   do if next(v) then return true end end
     return false
 end
 
@@ -669,12 +888,14 @@ CreateThread(function()
         local shouldHide = (not texturesReady)
             or (not globalEnabled)
             or IsPauseMenuActive()
+            or IsNuiFocused()
             or IsPlayerDead(PlayerId())
             or IsScreenFadedOut()
             or (not hasAnyRegistered() and not next(visState))
 
         if shouldHide then
             focusedId = nil
+            focusedSnapshot = nil
             holdPointId = nil
             holdStartTime = 0
             visState = {}
@@ -686,7 +907,7 @@ CreateThread(function()
         local inVehicle = IsPedInAnyVehicle(ped, false)
         local candidates = {}
 
-        local function evaluateCandidate(id, entry, worldPos, entity, boneName, boneIdx)
+        local function evaluateCandidate(id, entry, worldPos, entity, boneName, boneIdx, stateValue)
             if not worldPos then return end
             if inVehicle and not entry.allowInVehicle then return end
 
@@ -698,13 +919,14 @@ CreateThread(function()
             if sx < 0.02 or sx > 0.98 or sy < 0.02 or sy > 0.98 then return end
 
             local ctx = {
-                id       = id,
-                entity   = entity,
-                bone     = boneName or entry.bone,
-                boneIdx  = boneIdx,
-                coords   = worldPos,
-                distance = dist,
-                data     = entry.data,
+                id         = id,
+                entity     = entity,
+                bone       = boneName or entry.bone,
+                boneIdx    = boneIdx,
+                coords     = worldPos,
+                distance   = dist,
+                data       = entry.data,
+                stateValue = stateValue,
             }
 
             if isCallable(entry.canInteract) then
@@ -739,6 +961,7 @@ CreateThread(function()
                 entity     = entity,
                 boneName   = boneName,
                 boneIdx    = boneIdx,
+                stateValue = stateValue,
                 worldPos   = worldPos,
                 dist       = dist,
                 scale      = scale,
@@ -751,7 +974,7 @@ CreateThread(function()
 
         -- 1. Static world points
         for id, entry in pairs(staticPoints) do
-            evaluateCandidate(id, entry, entry.coords, nil, nil, nil)
+            evaluateCandidate(id, entry, entry.coords, nil, nil, nil, nil)
         end
 
         -- 2. Entity / bone points
@@ -760,7 +983,7 @@ CreateThread(function()
                 local pos = isCallable(entry.getPos)
                     and safeCall(entry.getPos, entry.entity, entry.bone, entry.boneIdx)
                     or resolveEntityWorldPos(entry.entity, entry.boneIdx, entry.offset)
-                evaluateCandidate(id, entry, pos, entry.entity, entry.bone, entry.boneIdx)
+                evaluateCandidate(id, entry, pos, entry.entity, entry.bone, entry.boneIdx, nil)
             else
                 entityPoints[id] = nil
             end
@@ -774,7 +997,33 @@ CreateThread(function()
                     local pos = isCallable(rule.getPos)
                         and safeCall(rule.getPos, ent, rule.bone, inst.boneIdx)
                         or resolveEntityWorldPos(ent, inst.boneIdx, rule.offset)
-                    evaluateCandidate(inst.id, rule, pos, ent, rule.bone, inst.boneIdx)
+                    evaluateCandidate(inst.id, rule, pos, ent, rule.bone, inst.boneIdx, nil)
+                end
+            end
+        end
+
+        -- 3b. Auto-discovered networked state-bag entities (e.g. ewe-inventory drop boxes)
+        for _, instMap in pairs(stateBagInstances) do
+            for ent, inst in pairs(instMap) do
+                if DoesEntityExist(ent) then
+                    local rule = inst.rule
+                    local pos = isCallable(rule.getPos)
+                        and safeCall(rule.getPos, ent, rule.bone, inst.boneIdx)
+                        or resolveEntityWorldPos(ent, inst.boneIdx, rule.offset)
+                    evaluateCandidate(inst.id, rule, pos, ent, rule.bone, inst.boneIdx, inst.stateValue)
+                end
+            end
+        end
+
+        -- 3c. Auto-discovered global object / ped predicate instances
+        for _, instMap in pairs(predicateInstances) do
+            for ent, inst in pairs(instMap) do
+                if DoesEntityExist(ent) then
+                    local rule = inst.rule
+                    local pos = isCallable(rule.getPos)
+                        and safeCall(rule.getPos, ent, rule.bone, inst.boneIdx)
+                        or resolveEntityWorldPos(ent, inst.boneIdx, rule.offset)
+                    evaluateCandidate(inst.id, rule, pos, ent, rule.bone, inst.boneIdx, nil)
                 end
             end
         end
@@ -789,7 +1038,7 @@ CreateThread(function()
                         local pos = isCallable(rule.getPos)
                             and safeCall(rule.getPos, veh, inst.boneName, inst.boneIdx, minDim, maxDim)
                             or resolveEntityWorldPos(veh, inst.boneIdx, rule.offset)
-                        evaluateCandidate(inst.id, rule, pos, veh, inst.boneName, inst.boneIdx)
+                        evaluateCandidate(inst.id, rule, pos, veh, inst.boneName, inst.boneIdx, nil)
                     end
                 end
             end
@@ -797,6 +1046,7 @@ CreateThread(function()
 
         if #candidates == 0 and not next(visState) then
             focusedId = nil
+            focusedSnapshot = nil
             holdPointId = nil
             holdStartTime = 0
             Wait(120)
@@ -838,14 +1088,16 @@ CreateThread(function()
         local focusedCtx = nil
         if bestFocused then
             focusedCtx = {
-                id       = bestFocused.id,
-                entity   = bestFocused.entity,
-                bone     = bestFocused.boneName or bestFocused.entry.bone,
-                boneIdx  = bestFocused.boneIdx,
-                coords   = bestFocused.worldPos,
-                distance = bestFocused.dist,
-                data     = bestFocused.entry.data,
+                id         = bestFocused.id,
+                entity     = bestFocused.entity,
+                bone       = bestFocused.boneName or bestFocused.entry.bone,
+                boneIdx    = bestFocused.boneIdx,
+                coords     = bestFocused.worldPos,
+                distance   = bestFocused.dist,
+                data       = bestFocused.entry.data,
+                stateValue = bestFocused.stateValue,
             }
+            focusedSnapshot = focusedCtx
             local sec = bestFocused.entry.secondary
             if type(sec) == 'table' then
                 if isCallable(sec.canInteract) then
@@ -854,6 +1106,8 @@ CreateThread(function()
                     secActive = true
                 end
             end
+        else
+            focusedSnapshot = nil
         end
 
         -- Primary Tap or Hold input on the single focused point
