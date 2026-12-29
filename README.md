@@ -2,9 +2,10 @@
 
 Standalone FiveM interaction framework that renders minimal white `O` circles directly inside GTA V's 3D GPU pass (`SetDrawOrigin` + Runtime TXD RGBA sprites) — **zero NUI latency**, completely welded to 3D bones, props, entities, and world coordinates. As you walk closer, the single focused `O` circle smoothly fades/morphs into a crisp `[E] Action` pill (tap or hold with a radial progress ring, optional red warning triangle, and optional stacked secondary `[G]` action).
 
-**Built-in Integrations:**
+**Built-in Module:**
 - **Vehicles (`client/vehicles.lua`):** Attaches `O` circles to trunks (`boot`), hoods (`bonnet`), and a single centered seam circle for dual rear cargo doors (`door_dside_r` + `door_pside_r`) on attached, stationary vehicles.
-- **EWE Inventory (`client/ewe_inventory.lua`):** Automatically detects placed ground drops (`prop_cs_cardbox_01` with `Entity(obj).state.eweDrop`) and renders a locked `O` → `[E] Open Drop` (ignoring decorative map boxes). Automatically hides while any NUI (`IsNuiFocused()`) is open.
+
+*(Like `ox_target`, all other scripts register their own interactions via exports — and `gem_interaction` automatically hides whenever `IsNuiFocused()` is true and cleans up on `onResourceStop`.)*
 
 ---
 

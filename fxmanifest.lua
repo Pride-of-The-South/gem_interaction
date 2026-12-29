@@ -24,5 +24,4 @@ shared_scripts {
 client_scripts {
     'client/main.lua',
     'client/vehicles.lua',
-    'client/ewe_inventory.lua',
 }

@@ -18,9 +18,3 @@ Config.VehicleViewDist            = 4.2
 Config.VehicleInteractDist        = 1.85
 Config.VehicleIncludeHood         = true  -- Attach 'O' circle to hood (bonnet) when standing at front
 Config.VehicleIncludeSideDoors    = false -- Enable later when full GTA 6 vehicle door/seat system is built
-
--- Optional built-in EWE Inventory integration
--- Detects placed drop boxes (`Entity(obj).state.eweDrop`) and draws a 3D-locked 'O' -> [E] Open Drop
-Config.EnableEweInventoryDrops = true
-Config.EweDropViewDist         = 5.0
-Config.EweDropInteractDist     = 2.2
