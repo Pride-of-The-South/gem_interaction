@@ -879,6 +879,13 @@ end
 
 local losCache = {} -- [id] = { at = ms, clear = bool }
 
+local function camRotToDir(rot)
+    local rx = math.rad(rot.x)
+    local rz = math.rad(rot.z)
+    local cosX = math.abs(math.cos(rx))
+    return vector3(-math.sin(rz) * cosX, math.cos(rz) * cosX, math.sin(rx))
+end
+
 CreateThread(function()
     while true do
         local ped = PlayerPedId()
@@ -902,6 +909,8 @@ CreateThread(function()
 
         local pPos = GetEntityCoords(ped)
         local camPos = GetGameplayCamCoord()
+        local camDir = camRotToDir(GetGameplayCamRot(2))
+        local aspect = GetAspectRatio(false)
         local frameNow = GetGameTimer()
         local inVehicle = IsPedInAnyVehicle(ped, false)
         local candidates = {}
@@ -961,9 +970,25 @@ CreateThread(function()
             local rawAlpha = math.max(0.0, math.min(1.0, (entry.viewDist - dist) / fadeZone))
             local alpha = rawAlpha * rawAlpha * (3.0 - 2.0 * rawAlpha)
 
-            local dx = sx - 0.5
+            -- Aspect-corrected screen distance from crosshair + true 3D camera ray alignment
+            local dx = (sx - 0.5) * aspect
             local dy = sy - 0.5
             local screenDist = math.sqrt(dx * dx + dy * dy)
+
+            local toWorld = worldPos - camPos
+            local toLen = #toWorld
+            local camDot = (toLen > 0.01)
+                and ((camDir.x * toWorld.x + camDir.y * toWorld.y + camDir.z * toWorld.z) / toLen)
+                or 1.0
+            local angleMiss = math.max(0.0, 1.0 - camDot)
+
+            -- Priority acts as a clean tie-breaker (preserves 0.01 > 0.00 at identical coords)
+            -- without overpowering camera aim when multiple interactions are close together.
+            local prioBonus = math.max(-0.08, math.min(0.08, (entry.priority or 0) * 0.012))
+            if (entry.priority or 0) > 0 and prioBonus < 0.004 then
+                prioBonus = 0.004
+            end
+            local stickiness = (id == focusedId) and 0.045 or 0.0
 
             local allowFocus = true
             if isCallable(entry.canFocus) then
@@ -985,7 +1010,7 @@ CreateThread(function()
                 alpha      = alpha,
                 inRange    = allowFocus and (dist <= entry.interactDist),
                 screenDist = screenDist,
-                score      = (screenDist * 2.2) + (dist * 0.35) - (entry.priority * 1.5),
+                score      = (screenDist * 3.6) + (angleMiss * 4.5) + (dist * 0.12) - prioBonus - stickiness,
             }
         end
 
