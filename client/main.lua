@@ -178,6 +178,7 @@ local function normalizeOptions(opts, ownerResource)
         holdTime       = opts.holdTime or 0,
         hintOnly       = opts.hintOnly or false,
         warning        = opts.warning or false,
+        requireLos     = (opts.requireLos == true),
         secondary      = opts.secondary or nil,
         canFocus       = opts.canFocus,
         priority       = opts.priority or 0,
@@ -876,6 +877,8 @@ local function hasAnyRegistered()
     return false
 end
 
+local losCache = {} -- [id] = { at = ms, clear = bool }
+
 CreateThread(function()
     while true do
         local ped = PlayerPedId()
@@ -898,6 +901,8 @@ CreateThread(function()
         end
 
         local pPos = GetEntityCoords(ped)
+        local camPos = GetGameplayCamCoord()
+        local frameNow = GetGameTimer()
         local inVehicle = IsPedInAnyVehicle(ped, false)
         local candidates = {}
 
@@ -925,6 +930,24 @@ CreateThread(function()
 
             if isCallable(entry.canInteract) then
                 if safeCall(entry.canInteract, ctx) ~= true then
+                    return
+                end
+            end
+
+            -- Cached wall-occlusion LOS check (world geometry flag 1 only; hides dots behind walls!)
+            if entry.requireLos then
+                local cached = losCache[id]
+                if not cached or (frameNow - cached.at) >= 150 then
+                    local ray = StartShapeTestRay(camPos.x, camPos.y, camPos.z, worldPos.x, worldPos.y, worldPos.z, 1, ped, 0)
+                    local _, hit, hitCoords = GetShapeTestResult(ray)
+                    local clear = true
+                    if hit == 1 and #(hitCoords - worldPos) > 0.30 then
+                        clear = false
+                    end
+                    cached = { at = frameNow, clear = clear }
+                    losCache[id] = cached
+                end
+                if not cached.clear then
                     return
                 end
             end
@@ -1043,6 +1066,7 @@ CreateThread(function()
             focusedSnapshot = nil
             holdPointId = nil
             holdStartTime = 0
+            losCache = {}
             Wait(120)
             goto continue_frame
         end
