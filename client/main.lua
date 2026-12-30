@@ -572,6 +572,37 @@ local function IsEnabled()
     return globalEnabled
 end
 
+local blockedIds      = {} -- [promptOrRuleId] = { [ownerRes] = true }
+
+local function isIdBlocked(id)
+    local owners = id and blockedIds[id]
+    return owners ~= nil and next(owners) ~= nil
+end
+
+local function SetIdBlocked(id, blocked)
+    if type(id) ~= 'string' or id == '' then return false end
+    local owner = GetInvokingResource() or GetCurrentResourceName()
+    if blocked then
+        blockedIds[id] = blockedIds[id] or {}
+        blockedIds[id][owner] = true
+    elseif blockedIds[id] then
+        blockedIds[id][owner] = nil
+        if next(blockedIds[id]) == nil then
+            blockedIds[id] = nil
+        end
+    end
+    return true
+end
+
+local function clearBlockedByResource(owner)
+    for id, owners in pairs(blockedIds) do
+        owners[owner] = nil
+        if next(owners) == nil then
+            blockedIds[id] = nil
+        end
+    end
+end
+
 exports('AddPoint',        AddPoint)
 exports('AddZone',         AddZone)
 exports('AddEntity',       AddEntity)
@@ -588,9 +619,11 @@ exports('RemoveByEntity',  RemoveByEntity)
 exports('RemoveResource',  RemoveResource)
 exports('SetEnabled',      SetEnabled)
 exports('IsEnabled',       IsEnabled)
+exports('SetIdBlocked',    SetIdBlocked)
 
 AddEventHandler('onResourceStop', function(stoppedRes)
     if stoppedRes == GetCurrentResourceName() then return end
+    clearBlockedByResource(stoppedRes)
     RemoveResource(stoppedRes)
 end)
 
@@ -917,6 +950,7 @@ CreateThread(function()
 
         local function evaluateCandidate(id, entry, worldPos, entity, boneName, boneIdx, stateValue)
             if not worldPos then return end
+            if isIdBlocked(id) or (entry.id and isIdBlocked(entry.id)) then return end
             if inVehicle and not entry.allowInVehicle then return end
 
             local dist = #(pPos - worldPos)
