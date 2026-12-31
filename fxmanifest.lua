@@ -15,6 +15,7 @@ files {
     'assets/ring_track.png',
     'assets/ring_seg.png',
     'assets/warn_red.png',
+    'assets/loot_glint.png',
 }
 
 shared_scripts {

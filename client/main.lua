@@ -8,8 +8,10 @@
 --   • Single focused 'O' morphs cleanly into a frosted [E] pill (tap or hold).
 -- =============================================================================
 
-local TXD_NAME = 'gem_interact_txd'
+local TXD_NAME       = 'gem_interact_txd'
+local GLINT_TXD_NAME = 'gem_interact_glow_txd'
 local texturesReady = false
+local glintTextureReady = false
 
 local nextId = 0
 local globalEnabled = true
@@ -59,6 +61,10 @@ CreateThread(function()
     CreateRuntimeTextureFromImage(txd, 'ring_track', 'assets/ring_track.png')
     CreateRuntimeTextureFromImage(txd, 'ring_seg',   'assets/ring_seg.png')
     CreateRuntimeTextureFromImage(txd, 'warn_red',   'assets/warn_red.png')
+    -- Dedicated runtime TXD for glow sprites (avoids FiveM's 8-texture pgDictionary cap on TXD_NAME!)
+    local glintTxd = CreateRuntimeTxd(GLINT_TXD_NAME)
+    local glintTex = CreateRuntimeTextureFromImage(glintTxd, 'loot_glint', 'assets/loot_glint.png')
+    glintTextureReady = (glintTex ~= nil and glintTex ~= 0)
     texturesReady = true
 end)
 
@@ -166,8 +172,48 @@ local function resolveEntityWorldPos(entity, boneIdx, offset)
     return GetEntityCoords(entity)
 end
 
+local function normalizeGlowOptions(glow)
+    if not glow then return nil end
+    if glow == true then
+        return {
+            mode       = Config.GlowDefaultMode or 'sheen',
+            dist       = Config.GlowDefaultDist or 12.0,
+            color      = Config.GlowOutlineColor or { 255, 224, 150 },
+            alpha      = Config.GlowOutlineAlpha or 65,
+            shader     = Config.GlowOutlineShader or 0,
+            sheenCol   = Config.GlowSheenColor or { 255, 218, 138 },
+            range      = Config.GlowSheenRange or 0.46,
+            intensity  = Config.GlowSheenIntensity or 0.28,
+            glintCol   = Config.GlowGlintColor or { 255, 232, 168 },
+            glintAlpha = Config.GlowGlintAlpha or 155,
+            glintSize  = Config.GlowGlintSize or 0.022,
+            pulse      = true,
+        }
+    end
+    if type(glow) == 'table' then
+        if glow.enabled == false then return nil end
+        return {
+            mode       = tostring(glow.mode or Config.GlowDefaultMode or 'sheen'),
+            dist       = tonumber(glow.dist) or Config.GlowDefaultDist or 12.0,
+            color      = type(glow.color) == 'table' and glow.color or (Config.GlowOutlineColor or { 255, 224, 150 }),
+            alpha      = tonumber(glow.alpha) or Config.GlowOutlineAlpha or 65,
+            shader     = tonumber(glow.shader) or Config.GlowOutlineShader or 0,
+            sheenCol   = type(glow.sheenColor) == 'table' and glow.sheenColor or (type(glow.color) == 'table' and glow.color or (Config.GlowSheenColor or { 255, 218, 138 })),
+            range      = tonumber(glow.range) or Config.GlowSheenRange or 0.46,
+            intensity  = tonumber(glow.intensity) or Config.GlowSheenIntensity or 0.28,
+            glintCol   = type(glow.glintColor) == 'table' and glow.glintColor or (type(glow.color) == 'table' and glow.color or (Config.GlowGlintColor or { 255, 232, 168 })),
+            glintAlpha = tonumber(glow.glintAlpha) or Config.GlowGlintAlpha or 155,
+            glintSize  = tonumber(glow.glintSize) or Config.GlowGlintSize or 0.022,
+            pulse      = (glow.pulse ~= false),
+        }
+    end
+    return nil
+end
+
 local function normalizeOptions(opts, ownerResource)
     opts = opts or {}
+    local glowCfg = normalizeGlowOptions(opts.glow)
+    local hideDot = (opts.hideIdleDot == true) or (glowCfg ~= nil and opts.hideIdleDot ~= false)
     return {
         resource       = ownerResource,
         label          = opts.label or 'Interact',
@@ -177,6 +223,8 @@ local function normalizeOptions(opts, ownerResource)
         interactDist   = opts.interactDist or Config.DefaultInteractDist,
         holdTime       = opts.holdTime or 0,
         hintOnly       = opts.hintOnly or false,
+        hideIdleDot    = hideDot,
+        glow           = glowCfg,
         warning        = opts.warning or false,
         requireLos     = (opts.requireLos == true),
         secondary      = opts.secondary or nil,
@@ -517,6 +565,8 @@ local function Update(id, patch)
             entry.coords = vector3(v.x, v.y, v.z)
         elseif k == 'offset' and v then
             entry.offset = vector3(v.x or 0.0, v.y or 0.0, v.z or 0.0)
+        elseif k == 'glow' then
+            entry.glow = normalizeGlowOptions(v)
         elseif k ~= 'id' and k ~= 'kind' and k ~= 'resource' then
             entry[k] = v
         end
@@ -594,6 +644,68 @@ local function SetIdBlocked(id, blocked)
     return true
 end
 
+local hiddenIdleDotIds     = {} -- [id] = { [ownerRes] = true }
+local globalHideIdleOwners = {} -- [ownerRes] = true
+
+local function isIdleDotHidden(id, entry)
+    if next(globalHideIdleOwners) ~= nil then return true end
+    if entry and entry.hideIdleDot == true then return true end
+    return hiddenIdleDotIds[id] ~= nil
+end
+
+local outlinedEntities = {} -- [entity] = true (for guaranteed SetEntityDrawOutline cleanup)
+local activeSheenList  = {} -- clustered PBR sheen lights nearby (empty -> Wait(400) = 0.00 ms!)
+local activeGlintList  = {} -- per-item subtle 3D specular glints nearby
+
+local function clearEntityOutline(ent)
+    if ent and outlinedEntities[ent] then
+        if DoesEntityExist(ent) then
+            pcall(SetEntityDrawOutline, ent, false)
+        end
+        outlinedEntities[ent] = nil
+    end
+end
+
+local function clearAllEntityOutlines()
+    for ent in pairs(outlinedEntities) do
+        if DoesEntityExist(ent) then
+            pcall(SetEntityDrawOutline, ent, false)
+        end
+        outlinedEntities[ent] = nil
+    end
+    activeSheenList = {}
+    activeGlintList = {}
+end
+
+local function SetGlow(id, glowOpts)
+    return Update(id, { glow = glowOpts })
+end
+
+local function SetHideIdleDot(id, hidden)
+    if type(id) ~= 'string' or id == '' then return false end
+    local owner = GetInvokingResource() or GetCurrentResourceName()
+    if hidden then
+        hiddenIdleDotIds[id] = hiddenIdleDotIds[id] or {}
+        hiddenIdleDotIds[id][owner] = true
+    elseif hiddenIdleDotIds[id] then
+        hiddenIdleDotIds[id][owner] = nil
+        if next(hiddenIdleDotIds[id]) == nil then
+            hiddenIdleDotIds[id] = nil
+        end
+    end
+    return true
+end
+
+local function SetIdleDotsHidden(hidden)
+    local owner = GetInvokingResource() or GetCurrentResourceName()
+    if hidden then
+        globalHideIdleOwners[owner] = true
+    else
+        globalHideIdleOwners[owner] = nil
+    end
+    return next(globalHideIdleOwners) ~= nil
+end
+
 local function clearBlockedByResource(owner)
     for id, owners in pairs(blockedIds) do
         owners[owner] = nil
@@ -601,30 +713,287 @@ local function clearBlockedByResource(owner)
             blockedIds[id] = nil
         end
     end
+    for id, owners in pairs(hiddenIdleDotIds) do
+        owners[owner] = nil
+        if next(owners) == nil then
+            hiddenIdleDotIds[id] = nil
+        end
+    end
+    globalHideIdleOwners[owner] = nil
 end
 
-exports('AddPoint',        AddPoint)
-exports('AddZone',         AddZone)
-exports('AddEntity',       AddEntity)
-exports('AddBone',         AddBone)
-exports('AddModel',        AddModel)
-exports('AddStateBag',     AddStateBag)
-exports('AddGlobalObject', AddGlobalObject)
-exports('AddGlobalPed',    AddGlobalPed)
-exports('AddVehicleBone',  AddVehicleBone)
-exports('GetFocused',      GetFocused)
-exports('Update',          Update)
-exports('Remove',          Remove)
-exports('RemoveByEntity',  RemoveByEntity)
-exports('RemoveResource',  RemoveResource)
-exports('SetEnabled',      SetEnabled)
-exports('IsEnabled',       IsEnabled)
-exports('SetIdBlocked',    SetIdBlocked)
+exports('AddPoint',          AddPoint)
+exports('AddZone',           AddZone)
+exports('AddEntity',         AddEntity)
+exports('AddBone',           AddBone)
+exports('AddModel',          AddModel)
+exports('AddStateBag',       AddStateBag)
+exports('AddGlobalObject',   AddGlobalObject)
+exports('AddGlobalPed',      AddGlobalPed)
+exports('AddVehicleBone',    AddVehicleBone)
+exports('GetFocused',        GetFocused)
+exports('Update',            Update)
+exports('Remove',            Remove)
+exports('RemoveByEntity',    RemoveByEntity)
+exports('RemoveResource',    RemoveResource)
+exports('SetEnabled',        SetEnabled)
+exports('IsEnabled',         IsEnabled)
+exports('SetIdBlocked',      SetIdBlocked)
+exports('SetHideIdleDot',    SetHideIdleDot)
+exports('SetIdleDotsHidden', SetIdleDotsHidden)
+exports('AreIdleDotsHidden', function() return next(globalHideIdleOwners) ~= nil end)
+exports('SetGlow',           SetGlow)
 
 AddEventHandler('onResourceStop', function(stoppedRes)
-    if stoppedRes == GetCurrentResourceName() then return end
+    if stoppedRes == GetCurrentResourceName() then
+        clearAllEntityOutlines()
+        return
+    end
     clearBlockedByResource(stoppedRes)
     RemoveResource(stoppedRes)
+end)
+
+-- =============================================================================
+-- SUBTLE LOOT GLOW CONTROLLER (0.00 MS IDLE AWAY FROM GLOWING LOOT!)
+-- =============================================================================
+-- Scans registered GI entries with `glow` at ~3.5 Hz (280ms) to toggle stateful
+-- `SetEntityDrawOutline` once on enter/exit and populate `activeSheenList` for
+-- the nearest props. Render thread sleeps completely when `activeSheenList` is empty.
+CreateThread(function()
+    local outlineColorSet = false
+    while true do
+        Wait(280)
+        if not globalEnabled then
+            clearAllEntityOutlines()
+            goto continue_glow_scan
+        end
+
+        local ped = PlayerPedId()
+        if not ped or ped == 0 or not DoesEntityExist(ped) or IsPauseMenuActive() then
+            clearAllEntityOutlines()
+            goto continue_glow_scan
+        end
+
+        local pPos = GetEntityCoords(ped)
+        local wantOutline = {}
+        local sheenCandidates = {}
+        local glintCandidates = {}
+
+        local function considerGlow(id, entry, ent, pos)
+            local g = entry and entry.glow
+            if not g or isIdBlocked(id) then return end
+            if not pos then return end
+            local dist = #(pPos - pos)
+            if dist > g.dist then return end
+
+            if isCallable(entry.canInteract) then
+                local ctx = { id = id, entity = ent, coords = pos, distance = dist, data = entry.data }
+                if safeCall(entry.canInteract, ctx) ~= true then return end
+            end
+
+            local mode = g.mode
+            if ent and ent ~= 0 and DoesEntityExist(ent) and (mode == 'outline' or mode == 'both') then
+                wantOutline[ent] = g
+            end
+            if mode == 'sheen' or mode == 'light' or mode == 'both' then
+                sheenCandidates[#sheenCandidates + 1] = {
+                    pos       = pos,
+                    r         = g.sheenCol[1] or 255,
+                    g         = g.sheenCol[2] or 218,
+                    b         = g.sheenCol[3] or 138,
+                    range     = g.range,
+                    intensity = g.intensity,
+                    dist      = dist,
+                    maxDist   = g.dist,
+                    pulse     = g.pulse,
+                }
+            end
+            if mode == 'sheen' or mode == 'glint' or mode == 'both' then
+                -- Stable deterministic phase offset per item so nearby props twinkle organically, not in lockstep
+                local phase = ((tonumber(ent) or 0) * 1.37 + pos.x * 2.13 + pos.y * 1.71) % 6.283
+                glintCandidates[#glintCandidates + 1] = {
+                    id      = id,
+                    pos     = pos,
+                    r       = g.glintCol[1] or 255,
+                    g       = g.glintCol[2] or 232,
+                    b       = g.glintCol[3] or 168,
+                    alpha   = g.glintAlpha or 155,
+                    size    = g.glintSize or 0.022,
+                    dist    = dist,
+                    maxDist = g.dist,
+                    pulse   = g.pulse,
+                    phase   = phase,
+                }
+            end
+        end
+
+        for id, entry in pairs(entityPoints) do
+            if entry.glow and DoesEntityExist(entry.entity) then
+                local pos = resolveEntityWorldPos(entry.entity, entry.boneIdx, entry.offset)
+                considerGlow(id, entry, entry.entity, pos)
+            end
+        end
+        for id, entry in pairs(staticPoints) do
+            if entry.glow and entry.coords then
+                considerGlow(id, entry, 0, entry.coords)
+            end
+        end
+        for _, instMap in pairs(modelInstances) do
+            for ent, inst in pairs(instMap) do
+                if inst.rule.glow and DoesEntityExist(ent) then
+                    considerGlow(inst.id, inst.rule, ent, resolveEntityWorldPos(ent, inst.boneIdx, inst.rule.offset))
+                end
+            end
+        end
+        for _, instMap in pairs(stateBagInstances) do
+            for ent, inst in pairs(instMap) do
+                if inst.rule.glow and DoesEntityExist(ent) then
+                    considerGlow(inst.id, inst.rule, ent, resolveEntityWorldPos(ent, inst.boneIdx, inst.rule.offset))
+                end
+            end
+        end
+        for _, instMap in pairs(predicateInstances) do
+            for ent, inst in pairs(instMap) do
+                if inst.rule.glow and DoesEntityExist(ent) then
+                    considerGlow(inst.id, inst.rule, ent, resolveEntityWorldPos(ent, inst.boneIdx, inst.rule.offset))
+                end
+            end
+        end
+
+        -- Remove outline from any entity no longer in range / removed / taken
+        for ent in pairs(outlinedEntities) do
+            if not wantOutline[ent] then
+                clearEntityOutline(ent)
+            end
+        end
+
+        -- Enable outline (stateful one-shot!) on newly in-range entities
+        for ent, g in pairs(wantOutline) do
+            if not outlinedEntities[ent] then
+                if not outlineColorSet then
+                    outlineColorSet = true
+                    pcall(SetEntityDrawOutlineColor, g.color[1] or 255, g.color[2] or 232, g.color[3] or 175, g.alpha or 55)
+                    pcall(SetEntityDrawOutlineShader, g.shader or 1)
+                end
+                pcall(SetEntityDrawOutline, ent, true)
+                outlinedEntities[ent] = true
+            end
+        end
+
+        -- Cluster nearby PBR sheen lights (prevents stacked blowout on tables & cuts GPU lights!)
+        local clusterR = Config.GlowClusterRadius or 0.58
+        local clustered = {}
+        if #sheenCandidates > 1 then
+            table.sort(sheenCandidates, function(a, b) return a.dist < b.dist end)
+        end
+        for i = 1, #sheenCandidates do
+            local c = sheenCandidates[i]
+            local merged = false
+            for j = 1, #clustered do
+                local cl = clustered[j]
+                if #(cl.pos - c.pos) <= clusterR then
+                    local n = cl.count + 1
+                    cl.pos = (cl.pos * cl.count + c.pos) / n
+                    cl.count = n
+                    cl.range = math.min(0.68, math.max(cl.range, c.range) + 0.04)
+                    cl.dist = math.min(cl.dist, c.dist)
+                    merged = true
+                    break
+                end
+            end
+            if not merged then
+                clustered[#clustered + 1] = {
+                    pos       = c.pos,
+                    r         = c.r,
+                    g         = c.g,
+                    b         = c.b,
+                    range     = c.range,
+                    intensity = c.intensity,
+                    dist      = c.dist,
+                    maxDist   = c.maxDist,
+                    pulse     = c.pulse,
+                    count     = 1,
+                }
+            end
+        end
+
+        local maxLights = Config.MaxGlowLights or 8
+        if #clustered > maxLights then
+            for i = #clustered, maxLights + 1, -1 do
+                clustered[i] = nil
+            end
+        end
+        activeSheenList = clustered
+
+        -- Cap simultaneous subtle glints to nearest Config.MaxGlowGlints
+        local maxGlints = Config.MaxGlowGlints or 16
+        if #glintCandidates > maxGlints then
+            table.sort(glintCandidates, function(a, b) return a.dist < b.dist end)
+            for i = #glintCandidates, maxGlints + 1, -1 do
+                glintCandidates[i] = nil
+            end
+        end
+        activeGlintList = glintCandidates
+
+        ::continue_glow_scan::
+    end
+end)
+
+-- Per-frame subtle loot sheen & glint drawer: sleeps 400ms (0.00 ms) whenever no glowing loot is nearby!
+CreateThread(function()
+    while true do
+        local sheens = activeSheenList
+        local glints = activeGlintList
+        if #sheens == 0 and #glints == 0 then
+            Wait(400)
+        else
+            local t = GetGameTimer() * 0.001
+            local pulseSpeed = Config.GlowPulseSpeed or 1.65
+            local pulseDepth = Config.GlowPulseDepth or 0.24
+
+            for i = 1, #sheens do
+                local s = sheens[i]
+                local fadeStart = s.maxDist * 0.72
+                local distFade = 1.0
+                if s.dist > fadeStart then
+                    distFade = math.max(0.0, 1.0 - (s.dist - fadeStart) / math.max(0.5, s.maxDist - fadeStart))
+                end
+                local breathe = s.pulse and (1.0 + math.sin(t * pulseSpeed + i * 0.9) * pulseDepth) or 1.0
+                local inten = s.intensity * distFade * breathe
+                if inten > 0.02 then
+                    DrawLightWithRange(s.pos.x, s.pos.y, s.pos.z + 0.09, s.r, s.g, s.b, s.range, inten)
+                end
+            end
+
+            if texturesReady and glintTextureReady and #glints > 0 then
+                local aspect = GetAspectRatio(false)
+                for i = 1, #glints do
+                    local gl = glints[i]
+                    -- Hide glint on the item currently showing the [E] pill so there's zero visual clutter
+                    if gl.id ~= focusedId then
+                        local fadeStart = gl.maxDist * 0.72
+                        local distFade = 1.0
+                        if gl.dist > fadeStart then
+                            distFade = math.max(0.0, 1.0 - (gl.dist - fadeStart) / math.max(0.5, gl.maxDist - fadeStart))
+                        end
+                        -- Smooth staggered shimmer wave (0.30 -> 1.00)
+                        local wave = gl.pulse and (0.65 + 0.35 * math.sin(t * pulseSpeed + gl.phase)) or 0.85
+                        local alpha = math.floor(gl.alpha * distFade * wave)
+                        if alpha > 8 then
+                            -- Gentle perspective shrink with distance so far loot stays crisp & delicate
+                            local dScale = math.max(0.58, math.min(1.05, 1.08 - (gl.dist / math.max(4.0, gl.maxDist)) * 0.45))
+                            local h = gl.size * dScale * (0.90 + 0.14 * wave)
+                            local w = h / aspect
+                            SetDrawOrigin(gl.pos.x, gl.pos.y, gl.pos.z + 0.06, 0)
+                            DrawSprite(GLINT_TXD_NAME, 'loot_glint', 0.0, 0.0, w, h, 0.0, gl.r, gl.g, gl.b, alpha)
+                            ClearDrawOrigin()
+                        end
+                    end
+                end
+            end
+            Wait(0)
+        end
+    end
 end)
 
 -- =============================================================================
@@ -1292,12 +1661,14 @@ CreateThread(function()
                 visState[c.id] = st
             end
 
-            local targetAlpha = isFocused and 1.0 or c.alpha
+            local hideDot = isIdleDotHidden(c.id, c.entry)
+            local targetAlpha = isFocused and 1.0 or (hideDot and 0.0 or c.alpha)
             st.alpha = st.alpha + (targetAlpha - st.alpha) * fadeLerp
             st.scale = st.scale + (c.scale - st.scale) * fadeLerp
             st.worldPos = c.worldPos
             st.key = c.entry.key
             st.hintOnly = c.entry.hintOnly
+            st.hideIdleDot = hideDot
 
             if isFocused then
                 if not st.wasFocused then
@@ -1356,8 +1727,10 @@ CreateThread(function()
                     visState[id] = nil
                 else
                     fadeOutCount = fadeOutCount + 1
-                    local wp = st.worldPos
-                    drawCircleO(wp.x, wp.y, wp.z, st.scale, st.alpha, aspect)
+                    if not st.hideIdleDot then
+                        local wp = st.worldPos
+                        drawCircleO(wp.x, wp.y, wp.z, st.scale, st.alpha, aspect)
+                    end
                 end
             end
         end
@@ -1368,7 +1741,7 @@ CreateThread(function()
             local item = drawQueue[i]
             if item.isFocused then
                 focusedDraw = item.st
-            else
+            elseif not item.st.hideIdleDot then
                 local st = item.st
                 local wp = st.worldPos
                 drawCircleO(wp.x, wp.y, wp.z, st.scale, st.alpha, aspect)
